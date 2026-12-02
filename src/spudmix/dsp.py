@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
+from scipy import signal
 from scipy.signal import sosfilt, sosfreqz
 
 BANDS = (31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0)
@@ -82,3 +83,76 @@ def db_to_lin(db: float) -> float:
 
 def lin_to_db(x: float, floor: float = -120.0) -> float:
     return max(floor, 20.0 * math.log10(x)) if x > 1e-6 else floor
+
+
+# ---- surround ---------------------------------------------------------------------------------------
+# Channel order follows the Windows default speaker masks:
+#   4 = FL FR BL BR, 6 = FL FR FC LFE BL BR, 8 = FL FR FC LFE BL BR SL SR
+LAYOUTS = {"stereo": 2, "quad": 4, "5.1": 6, "7.1": 8}
+LAYOUT_LABELS = {"stereo": "Stereo", "quad": "Quadraphonic (4.0)", "5.1": "Surround 5.1", "7.1": "Surround 7.1"}
+UPMIX_MODES = {
+    "front": "Front speakers only",
+    "mirror": "Fill every speaker (copy the stereo mix)",
+    "matrix": "Surround matrix (centre, bass and rear ambience)",
+}
+
+
+def layout_for_channels(n: int) -> str:
+    return {2: "stereo", 4: "quad", 6: "5.1", 8: "7.1"}.get(n, "stereo")
+
+
+class Upmixer:
+    """Turns a stereo mix into 4, 6 or 8 speaker channels. Stateful (bass filter, rear delay): keep one per stream."""
+
+    def __init__(self, channels: int, mode: str, fs: float):
+        self.n = max(2, int(channels))
+        self.mode = mode if mode in UPMIX_MODES else "mirror"
+        self.fs = float(fs)
+        self._delay = max(1, int(0.012 * fs))
+        self._tail = np.zeros(self._delay, dtype=np.float32)
+        fc = min(120.0, fs / 2 * 0.45)
+        self._sos = signal.butter(2, fc, btype="low", fs=fs, output="sos")
+        self._zi = np.zeros((self._sos.shape[0], 2))
+
+    def _bass(self, mid: np.ndarray) -> np.ndarray:
+        y, self._zi = signal.sosfilt(self._sos, mid.astype(np.float64), zi=self._zi)
+        return y.astype(np.float32)
+
+    def _rear(self, side: np.ndarray) -> np.ndarray:
+        joined = np.concatenate((self._tail, side))
+        self._tail = joined[len(joined) - self._delay:].copy()
+        return joined[: len(side)]
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        n_frames = len(x)
+        left, right = x[:, 0], x[:, 1]
+        out = np.zeros((n_frames, self.n), dtype=np.float32)
+        out[:, 0], out[:, 1] = left, right
+        if self.n == 2:
+            return out
+        mid = 0.5 * (left + right)
+        side = 0.5 * (left - right)
+        has_c = self.n >= 6
+        if self.mode == "front":
+            if has_c:                                     # keep the bass line alive on 5.1 / 7.1
+                out[:, 3] = self._bass(mid)
+            return out
+        if self.mode == "mirror":
+            if has_c:
+                out[:, 2] = 0.707 * mid
+                out[:, 3] = self._bass(mid)
+            rear = 2 if self.n == 4 else 4
+            out[:, rear], out[:, rear + 1] = left, right
+            if self.n == 8:
+                out[:, 6], out[:, 7] = left, right
+            return out
+        # matrix: centre carries the mid, rears carry delayed opposite-phase ambience
+        rear_sig = self._rear(side)
+        if has_c:
+            out[:, 2] = 0.707 * mid
+            out[:, 3] = self._bass(mid)
+        rear = 2 if self.n == 4 else 4
+        out[:, rear], out[:, rear + 1] = rear_sig, -rear_sig
+        if self.n == 8:
+            out[:, 6], out[:, 7] = 0.7 * side, -0.7 * side
+        return out

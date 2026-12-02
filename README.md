@@ -19,6 +19,8 @@
 - Gain, pan, mute and solo per input; gain and mute per output; peak meters
 - **Change a device without stopping**: swapping, adding or removing one input or output reopens only that stream
 - **Resizes with the window**: the whole interface scales up and down on any monitor, including full screen (F11)
+- **Audio format**: 44.1 kHz up to 384 kHz, 16 / 24 / 32-bit or 32-bit float, optional WASAPI exclusive mode
+- **Surround**: per-output 4.0, 5.1 or 7.1, with the stereo mix spread over the extra speakers
 - Forest, Waves or Dark background (settings menu)
 - Settings and routing are restored on launch
 
@@ -69,7 +71,10 @@ Settings are stored in `%APPDATA%\spudmix\settings.json`.
 - **App capture** needs Windows 10 build 20348 or newer / Windows 11. On older Windows, use *System audio*.
 - **Feedback**: if you send system audio to the output it is playing from, you will hear an echo. Route it to a different device or use per-app inputs.
 - **Troubleshooting**: run `spudmix --diagnose` to print the devices SpudMix can see and which capture features are available.
-- Latency is a few tens of milliseconds, depending on the buffer setting.
+- **Crackle or delay**: pick the buffer under *Audio format and buffer*. *Low delay* is about 40 ms but can crackle on a busy PC; *Safe* never should. If a stream runs dry, SpudMix enlarges its buffer by itself (shown as `buffer +N` next to the engine switch).
+- **Sample rate and bit depth**: in normal (shared) mode Windows fixes what a device runs at, and SpudMix converts. Turn on *Exclusive mode* to force the chosen values; other apps then cannot use that device. 192 kHz and above need a device that supports it and a fast CPU.
+- **Surround**: set the device to 5.1 / 7.1 in Windows first, then choose the layout from the output's ... menu. Inputs are mixed in stereo, so the extra speakers get a synthesised upmix.
+- **Dolby Atmos**: SpudMix cannot make or pass through native Atmos (that needs a Dolby licence). If Dolby Atmos for Headphones or Windows Sonic is enabled for the device in Windows, a 7.1 output from SpudMix is spatialised by Windows (not in exclusive mode).
 
 ## Development
 

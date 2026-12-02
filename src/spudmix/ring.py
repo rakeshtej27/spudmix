@@ -44,6 +44,15 @@ class DriftRing:
         with self.lock:
             return int(len(self.buf) - self.pos)
 
+    def grow(self, frames: int, limit: int) -> bool:
+        """Raise the fill target (more safety margin, more delay). Returns False once the limit is reached."""
+        with self.lock:
+            if self.target >= limit:
+                return False
+            self.target = min(limit, self.target + int(frames))
+            self.max = max(self.max, self.target * 8)
+            return True
+
     def prime(self, frames: int) -> None:
         """Pre-fill with silence so a freshly started consumer has headroom."""
         self.write(np.zeros((int(frames), 2), dtype=np.float32))

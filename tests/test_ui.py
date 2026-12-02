@@ -79,3 +79,35 @@ def test_eq_dialog_edits_state(app):
     dlg.close()
     win.timer.stop()
     win.close()
+
+
+def test_format_dialog_applies_rate_and_bits(app):
+    from spudmix.ui.format_dialog import FormatDialog
+
+    win, m = shots.build()
+    dlg = FormatDialog(win.engine, win)
+    dlg.rate.setCurrentIndex(dlg.rate.findData(96000))
+    dlg.bits.setCurrentIndex(dlg.bits.findData("int24"))
+    dlg.exclusive.setChecked(True)
+    dlg._apply()
+    assert m.fs == 96000 and win.engine.bits == "int24" and win.engine.exclusive
+    win.timer.stop()
+    win.close()
+    m.set_rate(48000)
+
+
+def test_surround_dialog_limits_layouts_to_device(app):
+    from spudmix.ui.format_dialog import SurroundDialog
+
+    win, m = shots.build()
+    out = next(iter(m.outputs.values()))
+    called = []
+    dlg = SurroundDialog(out, lambda: called.append(1), win, max_channels=6)
+    items = {dlg.layout.itemData(i): dlg.layout.model().item(i).isEnabled() for i in range(dlg.layout.count())}
+    assert items == {"stereo": True, "quad": True, "5.1": True, "7.1": False}
+    dlg.layout.setCurrentIndex(dlg.layout.findData("5.1"))
+    dlg.upmix.setCurrentIndex(dlg.upmix.findData("mirror"))
+    dlg._apply()
+    assert out.layout == "5.1" and out.upmix == "mirror" and called
+    win.timer.stop()
+    win.close()

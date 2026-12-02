@@ -255,3 +255,117 @@ def test_engine_reports_failed_device_without_stopping():
 
 def test_config_is_hashable():
     assert Config() == Config()
+
+
+# ---- surround, formats, adaptive buffer --------------------------------------------------------------
+def test_upmixer_layouts():
+    import numpy as np
+
+    from spudmix.dsp import Upmixer
+
+    t = np.arange(4800) / 48000.0
+    left = np.sin(2 * np.pi * 1000 * t).astype(np.float32)
+    x = np.stack([left, 0.5 * left], axis=1)
+    for n in (4, 6, 8):
+        for mode in ("front", "mirror", "matrix"):
+            y = Upmixer(n, mode, 48000).process(x)
+            assert y.shape == (4800, n) and np.isfinite(y).all()
+            assert np.allclose(y[:, :2], x)
+    front = Upmixer(8, "front", 48000).process(x)
+    assert np.abs(front[:, 4:]).max() == 0 and np.abs(front[:, 2]).max() == 0
+    mirror = Upmixer(8, "mirror", 48000).process(x)
+    assert np.allclose(mirror[:, 4:6], x) and np.allclose(mirror[:, 6:8], x)
+    # the LFE channel keeps bass and drops a 1 kHz tone
+    bass = np.sin(2 * np.pi * 50 * t).astype(np.float32)[:, None].repeat(2, axis=1)
+    lfe_bass = np.abs(Upmixer(6, "matrix", 48000).process(bass)[2400:, 3]).max()
+    lfe_hi = np.abs(Upmixer(6, "matrix", 48000).process(x)[2400:, 3]).max()
+    assert lfe_bass > 0.5 and lfe_hi < 0.05
+    # streaming in small blocks equals one big block (filter and delay state carried over)
+    up1, up2 = Upmixer(6, "matrix", 48000), Upmixer(6, "matrix", 48000)
+    whole = up1.process(x)
+    parts = np.concatenate([up2.process(x[i:i + 480]) for i in range(0, 4800, 480)])
+    assert np.allclose(whole, parts, atol=1e-5)
+
+
+def test_bit_depth_conversion():
+    import numpy as np
+
+    from spudmix.backends import _to_device
+
+    x = np.array([[1.0, -1.0], [0.0, 0.5], [2.0, -2.0]], dtype=np.float32)    # last row clips
+    assert _to_device(x, "float32") is x
+    assert _to_device(x, "int16").dtype == np.int16 and _to_device(x, "int16")[0, 0] == 32767
+    assert _to_device(x, "int32")[0, 0] == 2147483647 and _to_device(x, "int32")[2, 1] == -2147483647
+    packed = _to_device(x, "int24")
+    assert packed.dtype == np.uint8 and packed.size == x.size * 3
+    first = int.from_bytes(bytes(packed[:3]), "little", signed=True)
+    assert first == 8388607
+
+
+def test_block_length_is_constant_across_rates():
+    m = Mixer(48000)
+    eng = Engine(m, fake_factory)
+    assert eng.block == 512
+    for rate in (44100, 96000, 192000, 384000):
+        m.set_rate(rate)
+        assert abs(eng.block / rate - 0.0107) < 0.0035
+    eng.latency = "safe"
+    assert eng.block / 384000 > 0.015
+
+
+def test_set_format_reopens_streams_with_new_rate():
+    m = Mixer(48000)
+    o = m.add_output("Speakers", "spk")
+    a = m.add_source("mic", "Mic", "mic1")
+    seen = []
+
+    def factory(slot, spec, cfg):
+        seen.append((slot, cfg.fs, cfg.bits, cfg.exclusive))
+        return fake_factory(slot, spec, cfg)
+
+    eng = Engine(m, factory)
+    eng.start()
+    assert wait(lambda: eng.status(o)[0] == "ok" and eng.status(a)[0] == "ok")
+    first = eng._out[o].backend
+    eng.set_format(rate=96000, bits="int24", exclusive=True)
+    assert wait(lambda: first.stopped and eng._out[o].backend is not first and eng._out[o].backend is not None)
+    assert m.fs == 96000
+    assert ("out", 96000, "int24", True) in seen
+    eng.stop()
+
+
+def test_output_layout_change_only_reopens_that_output():
+    m = Mixer(FS)
+    o1, o2 = m.add_output("A", "a"), m.add_output("B", "b")
+    eng = Engine(m, fake_factory)
+    eng.start()
+    assert wait(lambda: eng.status(o1)[0] == "ok" and eng.status(o2)[0] == "ok")
+    b1, b2 = eng._out[o1].backend, eng._out[o2].backend
+    m.outputs[o1].layout = "7.1"
+    eng.sync()
+    assert wait(lambda: b1.stopped and eng._out[o1].backend is not b1 and eng._out[o1].backend is not None)
+    assert eng._out[o2].backend is b2 and not b2.stopped
+    eng.stop()
+
+
+def test_buffer_grows_after_underruns():
+    m = Mixer(FS)
+    o = m.add_output("A", "a")
+    eng = Engine(m, fake_factory)
+    eng.start()
+    assert wait(lambda: eng.status(o)[0] == "ok")
+    ring = eng._out[o].backend.ring
+    before = ring.target
+    ring.underruns += 3                          # pretend the device ran dry
+    assert wait(lambda: ring.target > before, timeout=4)
+    assert eng.stats()[0] >= 3 and eng.stats()[1] >= 1
+    eng.stop()
+
+
+def test_layout_persists():
+    m = Mixer(FS)
+    o = m.add_output("A", "a")
+    m.outputs[o].layout, m.outputs[o].upmix = "5.1", "mirror"
+    m2 = Mixer(FS)
+    m2.load_dict(m.to_dict())
+    assert m2.outputs[o].layout == "5.1" and m2.outputs[o].upmix == "mirror"

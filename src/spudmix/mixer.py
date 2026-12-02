@@ -44,6 +44,8 @@ class OutputState:
     mute: bool = False
     eq_on: bool = True
     eq: list = field(default_factory=_flat)
+    layout: str = "stereo"         # speaker layout sent to the device: stereo | quad | 5.1 | 7.1
+    upmix: str = "matrix"          # how a stereo mix fills extra speakers: front | mirror | matrix
 
 
 class Mixer:
@@ -56,6 +58,13 @@ class Mixer:
         self._eq: dict[str, GraphicEQ] = {}
         self._gain: dict[str, float] = {}
         self.peaks: dict[str, np.ndarray] = {}      # id -> [left, right] linear peak of the last block
+
+    def set_rate(self, fs: int) -> None:
+        """Change the mixing sample rate (filters are rebuilt lazily)."""
+        with self.lock:
+            if int(fs) != self.fs:
+                self.fs = int(fs)
+                self._eq.clear()
 
     # ---- model edits (UI thread) ------------------------------------------------------------------
     def _next_id(self, prefix: str) -> str:

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from . import devices
+from .dsp import LAYOUTS, Upmixer
 from .ring import DriftRing
 
 
@@ -20,9 +21,11 @@ from .ring import DriftRing
 class Config:
     fs: int = 48000
     block: int = 512
-    in_blocks: float = 2.0       # input ring target, in blocks
+    in_blocks: float = 3.0       # input ring target, in blocks
     out_blocks: float = 3.0      # output ring target, in blocks
-    low_latency: bool = False
+    dev_latency: float = 0.03    # latency requested from the device, seconds (0 = let PortAudio choose "high")
+    bits: str = "float32"        # sample format when opening a device exclusively: float32 | int32 | int24 | int16
+    exclusive: bool = False      # WASAPI exclusive mode (bit-perfect format, lower latency, locks the device)
 
 
 class Backend:
@@ -39,7 +42,8 @@ def friendly_error(exc: Exception) -> str:
     for code, msg in (("-9985", "The device is busy (another app may be using it exclusively)"),
                       ("-9996", "The device was not found - is it connected and switched on?"),
                       ("-9997", "The device rejected the audio format"),
-                      ("-9998", "The device doesn't support this number of channels"),
+                      ("-9998", "The device doesn't offer that many channels. For surround, set the speaker layout in Windows "
+                                 "(Sound > device > Configure)"),
                       ("-9999", "Windows reported an unexpected host error")):
         if code in text:
             return msg
@@ -53,30 +57,50 @@ def _stereo(x: np.ndarray) -> np.ndarray:
 
 
 # ---- PortAudio via sounddevice: microphones and playback devices ------------------------------------
-def _attempts(dev: devices.Device, kind: str, fs: int):
-    """Formats to try, best first. WASAPI auto_convert lets Windows resample, which is what Bluetooth needs."""
+BITS = {"float32": "32-bit float", "int32": "32-bit", "int24": "24-bit", "int16": "16-bit"}
+
+
+def _attempts(dev: devices.Device, kind: str, cfg: Config, want: int = 2):
+    """Formats to try, best first: (rate, channels, wasapi settings, dtype, exclusive).
+
+    Shared mode lets Windows resample (auto_convert), which is what Bluetooth needs. Exclusive mode asks for the
+    exact rate / bit depth and falls back to shared mode if the device refuses.
+    """
     import sounddevice as sd
 
     caps = dev.max_in if kind == "in" else dev.max_out
-    ch = min(2, caps)
+    ch = want if caps >= want else caps
     wasapi = "WASAPI" in dev.hostapi
     auto = sd.WasapiSettings(auto_convert=True) if wasapi else None
-    seen, out = set(), []
-    for rate, chans, extra in ((int(dev.rate), ch, auto), (fs, ch, auto), (int(dev.rate), ch, None),
-                               (fs, ch, None), (int(dev.rate), caps, None)):
-        key = (rate, chans, extra is not None)
-        if key not in seen and chans > 0:
+    out: list = []
+    if cfg.exclusive and wasapi and kind == "out":
+        out.append((cfg.fs, ch, sd.WasapiSettings(exclusive=True), cfg.bits, True))
+    native = int(dev.rate)
+    for rate, chans, extra in ((native, ch, auto), (cfg.fs, ch, auto), (native, ch, None), (cfg.fs, ch, None),
+                               (native, 2, auto), (native, min(2, caps), None)):
+        if chans > 0:
+            out.append((rate, chans, extra, "float32", False))
+    seen, uniq = set(), []
+    for rate, chans, extra, dtype, excl in out:
+        key = (rate, chans, extra is not None, dtype, excl)
+        if key not in seen:
             seen.add(key)
-            out.append((rate, chans, extra))
-    return out
+            uniq.append((rate, chans, extra, dtype, excl))
+    return uniq
+
+
+def _latency(cfg: Config):
+    return cfg.dev_latency if cfg.dev_latency > 0 else "high"
 
 
 class _SdBackend(Backend):
     KIND = "in"
+    WANT = 2
 
     def __init__(self, device: str, cfg: Config):
         self.device, self.cfg = device, cfg
         self.stream = None
+        self.format = ""
 
     def _open(self, make_stream, make_ring):
         try:
@@ -88,13 +112,17 @@ class _SdBackend(Backend):
             self.state, self.message = "error", "Device not found - is it connected?"
             return
         last = None
-        for rate, chans, extra in _attempts(dev, self.KIND, self.cfg.fs):
+        for rate, chans, extra, dtype, exclusive in _attempts(dev, self.KIND, self.cfg, self.WANT):
             try:
                 ring = make_ring(rate)
-                stream = make_stream(dev, rate, chans, extra, ring)
+                stream = make_stream(dev, rate, chans, extra, dtype, ring)
                 stream.start()
                 self.ring, self.stream = ring, stream
-                self.state, self.message = "ok", f"{rate // 1000 if rate % 1000 == 0 else rate / 1000:g} kHz"
+                note = f"{rate / 1000:g} kHz"
+                if self.KIND == "out":
+                    note += f" · {chans} ch" if chans > 2 else ""
+                    note += f" · {BITS.get(dtype, dtype)} exclusive" if exclusive else ""
+                self.state, self.message = "ok", note
                 return
             except Exception as e:           # try the next format
                 last = e
@@ -124,17 +152,35 @@ class DeviceInput(_SdBackend):
             r.prime(r.target)
             return r
 
-        def make_stream(dev, rate, chans, extra, ring):
+        def make_stream(dev, rate, chans, extra, dtype, ring):
             def cb(indata, frames, t, status):
                 ring.write(_stereo(indata))
             return sd.InputStream(device=dev.index, samplerate=rate, channels=chans, dtype="float32",
-                                  latency="low" if cfg.low_latency else "high", callback=cb, extra_settings=extra)
+                                  latency=_latency(cfg), callback=cb, extra_settings=extra)
 
         self._open(make_stream, make_ring)
 
 
+def _to_device(x: np.ndarray, dtype: str):
+    """float32 (frames, channels) -> what the stream wants. int24 is returned as packed little-endian bytes."""
+    if dtype == "float32":
+        return x
+    x = np.clip(x, -1.0, 1.0)
+    if dtype == "int16":
+        return (x * 32767.0).astype(np.int16)
+    if dtype == "int32":
+        return (x.astype(np.float64) * 2147483647.0).astype(np.int32)
+    pcm = (x.astype(np.float64) * 8388607.0).astype("<i4")
+    return pcm.view(np.uint8).reshape(len(x), x.shape[1], 4)[:, :, :3].reshape(-1)
+
+
 class DeviceOutput(_SdBackend):
     KIND = "out"
+
+    def __init__(self, device: str, cfg: Config, layout: str = "stereo", upmix: str = "matrix"):
+        super().__init__(device, cfg)
+        self.layout, self.upmix = layout, upmix
+        self.WANT = LAYOUTS.get(layout, 2)
 
     def start(self) -> None:
         import sounddevice as sd
@@ -146,16 +192,24 @@ class DeviceOutput(_SdBackend):
             r.prime(r.target)
             return r
 
-        def make_stream(dev, rate, chans, extra, ring):
+        def make_stream(dev, rate, chans, extra, dtype, ring):
+            up = Upmixer(chans, self.upmix, rate) if chans > 2 else None
+
             def cb(outdata, frames, t, status):
                 blk = ring.read(frames)
                 if chans == 1:
-                    outdata[:, 0] = blk.mean(axis=1)
+                    blk = blk.mean(axis=1, keepdims=True)
+                elif up is not None:
+                    blk = up.process(blk)
+                elif chans > 2:
+                    blk = np.pad(blk, ((0, 0), (0, chans - 2)))
+                data = _to_device(blk, dtype)
+                if dtype == "int24":
+                    np.frombuffer(outdata, dtype=np.uint8)[: data.size] = data
                 else:
-                    outdata[:] = 0.0
-                    outdata[:, :2] = blk
-            return sd.OutputStream(device=dev.index, samplerate=rate, channels=chans, dtype="float32",
-                                   latency="low" if cfg.low_latency else "high", callback=cb, extra_settings=extra)
+                    outdata[:] = data
+            return sd.OutputStream(device=dev.index, samplerate=rate, channels=chans, dtype=dtype,
+                                   latency=_latency(cfg), callback=cb, extra_settings=extra)
 
         self._open(make_stream, make_ring)
 
@@ -304,7 +358,7 @@ class AppInput(Backend):
 
 def default_factory(slot: str, spec: dict, cfg: Config) -> Backend:
     if slot == "out":
-        return DeviceOutput(spec.get("device", ""), cfg)
+        return DeviceOutput(spec.get("device", ""), cfg, spec.get("layout", "stereo"), spec.get("upmix", "matrix"))
     kind = spec["kind"]
     if kind == "mic":
         return DeviceInput(spec.get("device", ""), cfg)

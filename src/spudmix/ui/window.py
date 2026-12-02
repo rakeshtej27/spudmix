@@ -21,6 +21,7 @@ from ..mixer import Mixer
 from . import theme
 from .cards import AddCard, OutputCard, SourceCard
 from .eq_dialog import EqDialog
+from .format_dialog import FormatDialog, SurroundDialog
 from .glass import Backdrop, GlassCard, IconButton, ToggleSwitch
 from .icon import app_icon
 from .picker import PickerDialog, Providers
@@ -44,10 +45,11 @@ class MainWindow(QMainWindow):
         self.setWindowIcon(app_icon())
         self.providers = providers or Providers()
         saved = config.load() if settings is None else settings
-        self.mixer = mixer or Mixer()
+        self.mixer = mixer or Mixer(int(saved.get("rate", 48000)))
         if mixer is None and saved.get("mixer"):
             self.mixer.load_dict(saved["mixer"])
-        self.engine = engine or Engine(self.mixer, latency=saved.get("latency", "balanced"))
+        self.engine = engine or Engine(self.mixer, latency=saved.get("latency", "balanced"),
+                                       bits=saved.get("bits", "float32"), exclusive=bool(saved.get("exclusive", False)))
         self.scene = saved.get("scene", "Forest") if saved.get("scene") in SCENES else "Forest"
         self.eq_dialogs: dict[str, EqDialog] = {}
         self.source_cards: dict[str, SourceCard] = {}
@@ -67,7 +69,7 @@ class MainWindow(QMainWindow):
             self.resize(min(1360, screen.width() - 60) if screen else 1360, min(800, screen.height() - 80) if screen else 800)
         self._fit = QTimer(self, singleShot=True, interval=60)
         self._fit.timeout.connect(self.refit)
-        self.timer = QTimer(self, interval=33)
+        self.timer = QTimer(self, interval=40)
         self.timer.timeout.connect(self.tick)
         self.timer.start()
         QShortcut(QKeySequence("F11"), self, activated=self.toggle_fullscreen)
@@ -250,10 +252,23 @@ class MainWindow(QMainWindow):
     def card_menu(self, kind: str, ident: str, pos) -> None:
         menu = QMenu(self)
         menu.addAction("Rename…", lambda: self.rename(kind, ident))
+        if kind == "output":
+            menu.addAction("Surround sound & spatial audio…", lambda: self.open_surround(ident))
         menu.addAction("Change device…" if kind == "output" else "Change input…", lambda: self.change_device(kind, ident))
         menu.addSeparator()
         menu.addAction("Remove", lambda: self.remove(kind, ident))
         menu.exec(pos)
+
+    def open_surround(self, oid: str) -> None:
+        def changed():
+            self.engine.sync()                  # only this output reopens, with the new speaker layout
+            self.refresh_status()
+        SurroundDialog(self.mixer.outputs[oid], changed, self).exec()
+
+    def open_format(self) -> None:
+        if FormatDialog(self.engine, self).exec():
+            self.update_engine_label()
+            self.rebuild()
 
     def open_eq(self, kind: str, ident: str) -> None:
         if ident in self.eq_dialogs:
@@ -281,13 +296,8 @@ class MainWindow(QMainWindow):
             group.addAction(a)
             a.triggered.connect(lambda _=False, n=name: self.set_scene(n))
             menu.addAction(a)
-        menu.addSection("Audio buffer")
-        group2 = QActionGroup(menu)
-        for key, text in BUFFERS.items():
-            a = QAction(text, menu, checkable=True, checked=key == self.engine.latency)
-            group2.addAction(a)
-            a.triggered.connect(lambda _=False, k=key: self.engine.set_latency(k))
-            menu.addAction(a)
+        menu.addSeparator()
+        menu.addAction("Audio format and buffer…", self.open_format)
         menu.addSeparator()
         menu.addAction("Full screen (F11)", self.toggle_fullscreen)
         menu.exec(pos)
@@ -304,8 +314,16 @@ class MainWindow(QMainWindow):
         self.engine_switch.blockSignals(True)
         self.engine_switch.setChecked(on)
         self.engine_switch.blockSignals(False)
-        self.engine_status.setText(f"Running · {self.mixer.fs // 1000} kHz" if on else "Stopped")
+        self.update_engine_label()
         self.refresh_status()
+
+    def update_engine_label(self) -> None:
+        if not self.engine.running:
+            self.engine_status.setText("Stopped")
+            return
+        grown = self.engine.stats()[1]
+        extra = f" · buffer +{grown}" if grown else ""
+        self.engine_status.setText(self.engine.format_text() + extra)
 
     def toggle_fullscreen(self) -> None:
         self.showNormal() if self.isFullScreen() else self.showFullScreen()
@@ -322,8 +340,9 @@ class MainWindow(QMainWindow):
                 p = self.mixer.peaks.get(ident)
                 card.meter.push(*(float(p[0]), float(p[1])) if p is not None else zero)
         self._ticks += 1
-        if self._ticks % 12 == 0:
+        if self._ticks % 15 == 0:
             self.refresh_status()
+            self.update_engine_label()
 
     # ---- responsive scaling -------------------------------------------------------------------------
     def resizeEvent(self, e) -> None:
@@ -350,6 +369,7 @@ class MainWindow(QMainWindow):
     # ---- persistence --------------------------------------------------------------------------------
     def snapshot(self) -> dict:
         return {"mixer": self.mixer.to_dict(), "scene": self.scene, "latency": self.engine.latency,
+                "rate": self.mixer.fs, "bits": self.engine.bits, "exclusive": self.engine.exclusive,
                 "engine_on": self.engine.running, "geometry": bytes(self.saveGeometry().toBase64()).decode()}
 
     def closeEvent(self, e) -> None:
