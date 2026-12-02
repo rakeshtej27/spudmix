@@ -1,0 +1,376 @@
+"""Main window: inputs on the left, outputs on the right, everything scales with the window."""
+from __future__ import annotations
+
+from PySide6.QtCore import QByteArray, Qt, QTimer
+from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QMainWindow,
+    QMenu,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .. import config
+from ..engine import LATENCY, Engine
+from ..mixer import Mixer
+from . import theme
+from .cards import AddCard, OutputCard, SourceCard
+from .eq_dialog import EqDialog
+from .glass import Backdrop, GlassCard, IconButton, ToggleSwitch
+from .icon import app_icon
+from .picker import PickerDialog, Providers
+from .scale import px, scale
+from .scenes import SCENES
+
+BUFFERS = {"low": "Low latency", "balanced": "Balanced", "safe": "Safe (best for Bluetooth)"}
+
+
+def _label(text: str, name: str) -> QLabel:
+    lab = QLabel(text)
+    lab.setObjectName(name)
+    return lab
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, mixer: Mixer | None = None, engine: Engine | None = None, providers: Providers | None = None,
+                 settings: dict | None = None, autostart: bool = True):
+        super().__init__()
+        self.setWindowTitle("SpudMix")
+        self.setWindowIcon(app_icon())
+        self.providers = providers or Providers()
+        saved = config.load() if settings is None else settings
+        self.mixer = mixer or Mixer()
+        if mixer is None and saved.get("mixer"):
+            self.mixer.load_dict(saved["mixer"])
+        self.engine = engine or Engine(self.mixer, latency=saved.get("latency", "balanced"))
+        self.scene = saved.get("scene", "Forest") if saved.get("scene") in SCENES else "Forest"
+        self.eq_dialogs: dict[str, EqDialog] = {}
+        self.source_cards: dict[str, SourceCard] = {}
+        self.output_cards: dict[str, OutputCard] = {}
+        self._ticks = 0
+        self._first_run = not saved
+        self._build()
+        self.rebuild()
+        if self._first_run and not self.mixer.outputs:
+            self._add_default_output()
+        if autostart and saved.get("engine_on", True):
+            self.set_engine(True)
+        if saved.get("geometry"):
+            self.restoreGeometry(QByteArray.fromBase64(saved["geometry"].encode()))
+        else:
+            screen = self.screen().availableGeometry() if self.screen() else None
+            self.resize(min(1360, screen.width() - 60) if screen else 1360, min(800, screen.height() - 80) if screen else 800)
+        self._fit = QTimer(self, singleShot=True, interval=60)
+        self._fit.timeout.connect(self.refit)
+        self.timer = QTimer(self, interval=33)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start()
+        QShortcut(QKeySequence("F11"), self, activated=self.toggle_fullscreen)
+
+    # ---- layout -------------------------------------------------------------------------------------
+    def _build(self) -> None:
+        self.root = Backdrop(self.scene)
+        self.setCentralWidget(self.root)
+        self.outer = QVBoxLayout(self.root)
+
+        head = QHBoxLayout()
+        self.head = head
+        ident = GlassCard(30)
+        self.ident = ident
+        il = QHBoxLayout(ident)
+        self.il = il
+        from PySide6.QtWidgets import QLabel as _QLabel
+
+        logo = _QLabel()
+        self.logo = logo
+        col = QVBoxLayout()
+        col.setSpacing(0)
+        col.addWidget(_label("Virtual mixer", "sub"))
+        col.addWidget(_label("SpudMix", "app"))
+        il.addWidget(logo)
+        il.addLayout(col)
+        head.addWidget(ident)
+        head.addStretch()
+
+        settings = IconButton("gear", "Appearance and audio settings", 46)
+        settings.clicked.connect(lambda: self.settings_menu(settings.mapToGlobal(settings.rect().bottomLeft())))
+        head.addWidget(settings)
+        engine = GlassCard(30)
+        self.engine_card = engine
+        el = QHBoxLayout(engine)
+        self.el = el
+        ecol = QVBoxLayout()
+        ecol.setSpacing(0)
+        ecol.addWidget(_label("Engine", "title"))
+        self.engine_status = _label("Stopped", "sub")
+        ecol.addWidget(self.engine_status)
+        el.addLayout(ecol)
+        self.engine_switch = ToggleSwitch()
+        self.engine_switch.toggled.connect(self.set_engine)
+        el.addWidget(self.engine_switch)
+        head.addWidget(engine)
+        self.outer.addLayout(head)
+
+        body = QHBoxLayout()
+        self.body = body
+        self.in_row, in_box = self._panel("INPUTS", "Everything you want to hear: mics, apps, system audio")
+        self.out_row, out_box = self._panel("OUTPUTS", "Where it plays: speakers, headphones, Bluetooth")
+        self.body.addLayout(in_box, 5)
+        self.body.addLayout(out_box, 3)
+        self.in_box, self.out_box = in_box, out_box
+        self.outer.addLayout(body, 1)
+        self._metrics()
+
+    def _panel(self, title: str, hint: str):
+        box = QVBoxLayout()
+        box.setSpacing(px(8))
+        top = QHBoxLayout()
+        top.addWidget(_label(title, "section"))
+        top.addWidget(_label(hint, "hint"), 1)
+        box.addLayout(top)
+        host = QWidget()
+        host.setObjectName("host")
+        row = QHBoxLayout(host)
+        row.setContentsMargins(0, 0, 0, px(8))
+        scroll = QScrollArea()
+        scroll.setWidget(host)
+        scroll.setWidgetResizable(True)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.viewport().setAutoFillBackground(False)
+        box.addWidget(scroll, 1)
+        return row, box
+
+    def _metrics(self) -> None:
+        self.outer.setContentsMargins(px(28), px(22), px(28), px(18))
+        self.outer.setSpacing(px(16))
+        self.head.setSpacing(px(12))
+        self.il.setContentsMargins(px(10), px(8), px(24), px(8))
+        self.il.setSpacing(px(12))
+        self.logo.setPixmap(app_icon().pixmap(px(36), px(36)))
+        self.el.setContentsMargins(px(24), px(8), px(12), px(8))
+        self.el.setSpacing(px(16))
+        self.body.setSpacing(px(24))
+        for row in (self.in_row, self.out_row):
+            row.setSpacing(px(12))
+
+    # ---- cards --------------------------------------------------------------------------------------
+    @staticmethod
+    def _clear(row: QHBoxLayout) -> None:
+        while row.count():
+            item = row.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+    def rebuild(self) -> None:
+        self._clear(self.in_row)
+        self._clear(self.out_row)
+        self.source_cards.clear()
+        self.output_cards.clear()
+        for sid in self.mixer.sources:
+            card = SourceCard(self, sid)
+            self.source_cards[sid] = card
+            self.in_row.addWidget(card, 1)
+        add_in = AddCard("Add input", "A mic, an app that's playing, or all system audio",
+                         compact=bool(self.mixer.sources))
+        add_in.clicked.connect(self.add_input)
+        self.in_row.addWidget(add_in, 1 if not self.mixer.sources else 0)
+        for oid in self.mixer.outputs:
+            card = OutputCard(self, oid)
+            self.output_cards[oid] = card
+            self.out_row.addWidget(card, 1)
+        add_out = AddCard("Add output", "Speakers, headphones or a Bluetooth device", compact=bool(self.mixer.outputs))
+        add_out.clicked.connect(self.add_output)
+        self.out_row.addWidget(add_out, 1 if not self.mixer.outputs else 0)
+        for w in self.findChildren(QWidget):
+            if hasattr(w, "rescale") and not isinstance(w, (SourceCard, OutputCard, AddCard)):
+                w.rescale()
+        self.body.setStretchFactor(self.in_box, len(self.mixer.sources) + 1)
+        self.body.setStretchFactor(self.out_box, len(self.mixer.outputs) + 1)
+        self.refresh_status()
+
+    def _add_default_output(self) -> None:
+        try:
+            first = self.providers.outputs()[0].label
+        except Exception:
+            first = "Speakers"
+        self.mixer.add_output(first, "")
+        self.engine.sync()
+        self.rebuild()
+
+    # ---- actions ------------------------------------------------------------------------------------
+    def add_input(self) -> None:
+        dlg = PickerDialog("input", self.providers, self)
+        if dlg.exec() and dlg.spec:
+            s = dlg.spec
+            self.mixer.add_source(s["kind"], s["name"], s.get("device", ""), s.get("app", ""))
+            self.engine.sync()
+            self.rebuild()
+
+    def add_output(self) -> None:
+        dlg = PickerDialog("output", self.providers, self)
+        if dlg.exec() and dlg.spec:
+            self.mixer.add_output(dlg.spec["name"], dlg.spec["device"])
+            self.engine.sync()
+            self.rebuild()
+
+    def change_device(self, kind: str, ident: str) -> None:
+        dlg = PickerDialog("input" if kind == "source" else "output", self.providers, self, replace=True)
+        if not (dlg.exec() and dlg.spec):
+            return
+        s = dlg.spec
+        with self.mixer.lock:
+            if kind == "source":
+                st = self.mixer.sources[ident]
+                st.kind, st.name, st.device, st.app = s["kind"], s["name"], s.get("device", ""), s.get("app", "")
+            else:
+                st = self.mixer.outputs[ident]
+                st.name, st.device = s["name"], s["device"]
+        self.engine.sync()                      # only this one stream is reopened; nothing else stops
+        self.rebuild()
+
+    def rename(self, kind: str, ident: str) -> None:
+        st = (self.mixer.sources if kind == "source" else self.mixer.outputs)[ident]
+        text, ok = QInputDialog.getText(self, "Rename", "Name", text=st.name)
+        if ok and text.strip():
+            st.name = text.strip()
+            self.rebuild()
+
+    def remove(self, kind: str, ident: str) -> None:
+        if ident in self.eq_dialogs:
+            self.eq_dialogs.pop(ident).close()
+        (self.mixer.remove_source if kind == "source" else self.mixer.remove_output)(ident)
+        self.engine.sync()
+        self.rebuild()
+
+    def card_menu(self, kind: str, ident: str, pos) -> None:
+        menu = QMenu(self)
+        menu.addAction("Rename…", lambda: self.rename(kind, ident))
+        menu.addAction("Change device…" if kind == "output" else "Change input…", lambda: self.change_device(kind, ident))
+        menu.addSeparator()
+        menu.addAction("Remove", lambda: self.remove(kind, ident))
+        menu.exec(pos)
+
+    def open_eq(self, kind: str, ident: str) -> None:
+        if ident in self.eq_dialogs:
+            self.eq_dialogs[ident].raise_()
+            self.eq_dialogs[ident].activateWindow()
+            return
+        st = (self.mixer.sources if kind == "source" else self.mixer.outputs)[ident]
+        cards = self.source_cards if kind == "source" else self.output_cards
+
+        def changed():
+            if ident in cards:
+                cards[ident].refresh_eq()
+
+        dlg = EqDialog(st.name, st, changed, self)
+        dlg.finished.connect(lambda _=0, i=ident: self.eq_dialogs.pop(i, None))
+        self.eq_dialogs[ident] = dlg
+        dlg.show()
+
+    def settings_menu(self, pos) -> None:
+        menu = QMenu(self)
+        menu.addSection("Background")
+        group = QActionGroup(menu)
+        for name in SCENES:
+            a = QAction(name, menu, checkable=True, checked=name == self.scene)
+            group.addAction(a)
+            a.triggered.connect(lambda _=False, n=name: self.set_scene(n))
+            menu.addAction(a)
+        menu.addSection("Audio buffer")
+        group2 = QActionGroup(menu)
+        for key, text in BUFFERS.items():
+            a = QAction(text, menu, checkable=True, checked=key == self.engine.latency)
+            group2.addAction(a)
+            a.triggered.connect(lambda _=False, k=key: self.engine.set_latency(k))
+            menu.addAction(a)
+        menu.addSeparator()
+        menu.addAction("Full screen (F11)", self.toggle_fullscreen)
+        menu.exec(pos)
+
+    def set_scene(self, name: str) -> None:
+        self.scene = name
+        self.root.set_scene(name)
+
+    def set_engine(self, on: bool) -> None:
+        if on:
+            self.engine.start()
+        else:
+            self.engine.stop()
+        self.engine_switch.blockSignals(True)
+        self.engine_switch.setChecked(on)
+        self.engine_switch.blockSignals(False)
+        self.engine_status.setText(f"Running · {self.mixer.fs // 1000} kHz" if on else "Stopped")
+        self.refresh_status()
+
+    def toggle_fullscreen(self) -> None:
+        self.showNormal() if self.isFullScreen() else self.showFullScreen()
+
+    # ---- live updates -------------------------------------------------------------------------------
+    def refresh_status(self) -> None:
+        for card in (*self.source_cards.values(), *self.output_cards.values()):
+            card.refresh_status()
+
+    def tick(self) -> None:
+        zero = (0.0, 0.0)
+        for cards in (self.source_cards, self.output_cards):
+            for ident, card in cards.items():
+                p = self.mixer.peaks.get(ident)
+                card.meter.push(*(float(p[0]), float(p[1])) if p is not None else zero)
+        self._ticks += 1
+        if self._ticks % 12 == 0:
+            self.refresh_status()
+
+    # ---- responsive scaling -------------------------------------------------------------------------
+    def resizeEvent(self, e) -> None:
+        super().resizeEvent(e)
+        if hasattr(self, "_fit"):
+            self._fit.start()
+
+    def showEvent(self, e) -> None:
+        super().showEvent(e)
+        QTimer.singleShot(0, self.refit)
+
+    def refit(self) -> None:
+        if scale.fit(self.width(), self.height()):
+            self.apply_scale()
+
+    def apply_scale(self) -> None:
+        QApplication.instance().setStyleSheet(theme.qss())
+        self._metrics()
+        for w in (self, *self.eq_dialogs.values()):
+            for child in w.findChildren(QWidget):
+                if hasattr(child, "rescale"):
+                    child.rescale()
+
+    # ---- persistence --------------------------------------------------------------------------------
+    def snapshot(self) -> dict:
+        return {"mixer": self.mixer.to_dict(), "scene": self.scene, "latency": self.engine.latency,
+                "engine_on": self.engine.running, "geometry": bytes(self.saveGeometry().toBase64()).decode()}
+
+    def closeEvent(self, e) -> None:
+        data = self.snapshot()
+        self.timer.stop()
+        for d in list(self.eq_dialogs.values()):
+            d.close()
+        self.engine.stop()
+        config.save(data)
+        super().closeEvent(e)
+
+
+def main() -> None:
+    import sys
+
+    app = QApplication(sys.argv)
+    app.setApplicationName("SpudMix")
+    app.setStyleSheet(theme.qss())
+    win = MainWindow()
+    win.show()
+    sys.exit(app.exec())
+
+
+__all__ = ["BUFFERS", "LATENCY", "MainWindow", "main"]
