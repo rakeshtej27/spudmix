@@ -13,7 +13,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from . import devices
-from .dsp import LAYOUTS, Upmixer
+from .dsp import LAYOUT_POSITIONS, LAYOUTS, SpeakerBus, Upmixer
 from .ring import DriftRing
 
 
@@ -24,7 +24,7 @@ class Config:
     in_blocks: float = 3.0       # input ring target, in blocks
     out_blocks: float = 3.0      # output ring target, in blocks
     dev_latency: float = 0.03    # latency requested from the device, seconds (0 = let PortAudio choose "high")
-    bits: str = "float32"        # sample format when opening a device exclusively: float32 | int32 | int24 | int16
+    bits: str = "float32"        # output word length: int8 | int16 | int20 | int24 | int32 | float32
     exclusive: bool = False      # WASAPI exclusive mode (bit-perfect format, lower latency, locks the device)
 
 
@@ -32,6 +32,10 @@ class Backend:
     ring: DriftRing | None = None
     state = "starting"
     message = ""
+    continuous = True        # False for capture streams that legitimately go quiet while nothing is playing
+
+    def rings(self) -> list:
+        return [self.ring] if self.ring is not None else []
 
     def start(self) -> None: ...
     def stop(self) -> None: ...
@@ -57,7 +61,24 @@ def _stereo(x: np.ndarray) -> np.ndarray:
 
 
 # ---- PortAudio via sounddevice: microphones and playback devices ------------------------------------
-BITS = {"float32": "32-bit float", "int32": "32-bit", "int24": "24-bit", "int16": "16-bit"}
+# choice -> (label, bits kept, container the device stream uses when opened exclusively)
+DEPTHS = {"int8": ("8-bit", 8, "int16"), "int16": ("16-bit", 16, "int16"), "int20": ("20-bit", 20, "int24"),
+          "int24": ("24-bit", 24, "int24"), "int32": ("32-bit", 32, "int32"), "float32": ("32-bit float", None, "float32")}
+BITS = {k: v[0] for k, v in DEPTHS.items()}
+
+
+def container(bits: str) -> str:
+    return DEPTHS.get(bits, DEPTHS["float32"])[2]
+
+
+def quantize(x: np.ndarray, bits: str) -> np.ndarray:
+    """Reduce to the chosen word length with TPDF dither (only matters below 24 bits; float32 has 24)."""
+    depth = DEPTHS.get(bits, DEPTHS["float32"])[1]
+    if depth is None or depth >= 24:
+        return x
+    q = 2.0 ** (depth - 1)
+    noise = (np.random.random(x.shape) - np.random.random(x.shape)).astype(np.float32)
+    return (np.round(x * q + noise) / q).astype(np.float32)
 
 
 def _attempts(dev: devices.Device, kind: str, cfg: Config, want: int = 2):
@@ -74,7 +95,7 @@ def _attempts(dev: devices.Device, kind: str, cfg: Config, want: int = 2):
     auto = sd.WasapiSettings(auto_convert=True) if wasapi else None
     out: list = []
     if cfg.exclusive and wasapi and kind == "out":
-        out.append((cfg.fs, ch, sd.WasapiSettings(exclusive=True), cfg.bits, True))
+        out.append((cfg.fs, ch, sd.WasapiSettings(exclusive=True), container(cfg.bits), True))
     native = int(dev.rate)
     for rate, chans, extra in ((native, ch, auto), (cfg.fs, ch, auto), (native, ch, None), (cfg.fs, ch, None),
                                (native, 2, auto), (native, min(2, caps), None)):
@@ -121,7 +142,8 @@ class _SdBackend(Backend):
                 note = f"{rate / 1000:g} kHz"
                 if self.KIND == "out":
                     note += f" · {chans} ch" if chans > 2 else ""
-                    note += f" · {BITS.get(dtype, dtype)} exclusive" if exclusive else ""
+                    note += f" · {BITS.get(self.cfg.bits, '')} exclusive" if exclusive else ""
+                note += " · Bluetooth" if dev.bluetooth else ""
                 self.state, self.message = "ok", note
                 return
             except Exception as e:           # try the next format
@@ -181,6 +203,8 @@ class DeviceOutput(_SdBackend):
         super().__init__(device, cfg)
         self.layout, self.upmix = layout, upmix
         self.WANT = LAYOUTS.get(layout, 2)
+        self.cb_max = 0.0
+        self.dev_latency_ms = 0.0
 
     def start(self) -> None:
         import sounddevice as sd
@@ -196,7 +220,10 @@ class DeviceOutput(_SdBackend):
             up = Upmixer(chans, self.upmix, rate) if chans > 2 else None
 
             def cb(outdata, frames, t, status):
+                t0 = time.perf_counter()
                 blk = ring.read(frames)
+                if cfg.bits != "float32":
+                    blk = quantize(blk, cfg.bits)
                 if chans == 1:
                     blk = blk.mean(axis=1, keepdims=True)
                 elif up is not None:
@@ -208,10 +235,112 @@ class DeviceOutput(_SdBackend):
                     np.frombuffer(outdata, dtype=np.uint8)[: data.size] = data
                 else:
                     outdata[:] = data
-            return sd.OutputStream(device=dev.index, samplerate=rate, channels=chans, dtype=dtype,
-                                   latency=_latency(cfg), callback=cb, extra_settings=extra)
+                self.cb_max = max(self.cb_max, time.perf_counter() - t0)
+            stream = sd.OutputStream(device=dev.index, samplerate=rate, channels=chans, dtype=dtype,
+                                     latency=_latency(cfg), callback=cb, extra_settings=extra)
+            self.dev_latency_ms = float(stream.latency) * 1000.0
+            return stream
 
         self._open(make_stream, make_ring)
+
+
+# ---- a custom surround system: every speaker can live on a different output device ------------------
+class _Fan:
+    """What the mix loop writes to: it upmixes the stereo mix and hands each device its own stereo stream."""
+
+    def __init__(self, owner: "SurroundOutput"):
+        self.owner = owner
+
+    def write(self, blk: np.ndarray) -> None:
+        self.owner.distribute(blk)
+
+
+class SurroundOutput(Backend):
+    def __init__(self, spec: dict, cfg: Config, make=None):
+        self.spec, self.cfg = spec, cfg
+        self.make = make or (lambda device, c: DeviceOutput(device, c))
+        self.layout = spec.get("layout", "5.1")
+        self.positions = LAYOUT_POSITIONS.get(self.layout, LAYOUT_POSITIONS["stereo"])
+        self.speakers = spec.get("speakers", {})
+        self.subs: dict[str, Backend] = {}
+        self.bus = SpeakerBus(self.layout, spec.get("upmix", "matrix"), cfg.fs, self.speakers)
+        self.ring = _Fan(self)
+        self._tone: list | None = None            # [channel index, samples left, phase]
+        self._lock = threading.Lock()
+        self.map: dict[str, list[tuple[int, str]]] = {}
+        for i, pos in enumerate(self.positions):
+            sp = self.speakers.get(pos) or {}
+            dev = sp.get("device")
+            if dev is not None:
+                self.map.setdefault(dev, []).append((i, sp.get("ch", "both")))
+
+    # state is derived from the member devices, so a device that comes up later (or fails later) shows correctly
+    @property
+    def state(self) -> str:
+        if not self.subs:
+            return "error"
+        ok = sum(1 for b in self.subs.values() if b.state == "ok")
+        return "ok" if ok == len(self.subs) else "waiting" if ok else "error"
+
+    @property
+    def message(self) -> str:
+        if not self.subs:
+            return "No speakers assigned to a device"
+        bad = [b for b in self.subs.values() if b.state != "ok"]
+        if not bad:
+            return f"{len(self.positions)} speakers on {len(self.subs)} device{'s' if len(self.subs) != 1 else ''}"
+        return f"{len(self.subs) - len(bad)} of {len(self.subs)} devices working: {bad[0].message}"
+
+    def rings(self) -> list:
+        return [b.ring for b in self.subs.values() if getattr(b, "ring", None) is not None]
+
+    def start(self) -> None:
+        for device in self.map:
+            be = self.make(device, self.cfg)
+            try:
+                be.start()
+            except Exception as e:
+                be.state, be.message = "error", friendly_error(e)
+            self.subs[device] = be
+
+    def stop(self) -> None:
+        for be in list(self.subs.values()):
+            try:
+                be.stop()
+            except Exception:
+                pass
+
+    def test(self, pos: str, seconds: float = 1.2) -> None:
+        if pos in self.positions:
+            with self._lock:
+                self._tone = [self.positions.index(pos), int(seconds * self.cfg.fs), 0]
+
+    def distribute(self, blk: np.ndarray) -> None:
+        up = self.bus.process(blk)
+        with self._lock:
+            tone = self._tone
+            if tone is not None:
+                idx, left, phase = tone
+                n = min(left, len(up))
+                fs = self.cfg.fs
+                env = np.minimum(1.0, np.minimum(left, int(0.1 * fs)) / max(1, int(0.1 * fs)))
+                t = (np.arange(n) + phase) / fs
+                up[:n, idx] += (0.3 * env * np.sin(2 * np.pi * 440.0 * t)).astype(np.float32)
+                tone[1], tone[2] = left - n, phase + n
+                if tone[1] <= 0:
+                    self._tone = None
+        for device, members in self.map.items():
+            be = self.subs.get(device)
+            ring = getattr(be, "ring", None)
+            if ring is None:
+                continue
+            pair = np.zeros((len(up), 2), dtype=np.float32)
+            for idx, ch in members:
+                if ch in ("both", "L"):
+                    pair[:, 0] += up[:, idx]
+                if ch in ("both", "R"):
+                    pair[:, 1] += up[:, idx]
+            ring.write(np.clip(pair, -1.0, 1.0))
 
 
 # ---- Windows: system audio (WASAPI loopback) --------------------------------------------------------
@@ -232,6 +361,8 @@ def _pyaudio():
 
 class LoopbackInput(Backend):
     """Everything that plays through one output device."""
+
+    continuous = False
 
     def __init__(self, device: str, cfg: Config):
         self.device, self.cfg = device, cfg
@@ -292,6 +423,10 @@ class LoopbackInput(Backend):
 class AppInput(Backend):
     """Audio of a single app (and its helper processes). Attaches automatically whenever the app is running."""
 
+    continuous = False
+    ATTACHED_POLL = 2.0      # seconds between "is it still running" checks while capturing
+    SEARCH_POLL = 3.0        # seconds between process-list scans while the app isn't running
+
     def __init__(self, exe: str, cfg: Config):
         self.exe, self.cfg = exe, cfg
         self._cap = None
@@ -332,23 +467,35 @@ class AppInput(Backend):
             except Exception:
                 pass
 
+    def _alive(self) -> bool:
+        """Is the captured process still there? Deliberately cheap: no process-list scan while capturing."""
+        if self._cap is None or self._pid is None or not self._cap.is_running:
+            return False
+        try:
+            import psutil
+
+            return psutil.pid_exists(self._pid)
+        except ImportError:
+            return True
+
     def _watch(self) -> None:
         while not self._stop.is_set():
             try:
-                pid = devices.find_app_pid(self.exe)
-                if self._cap is not None and (pid != self._pid or not self._cap.is_running):
+                if self._cap is not None and not self._alive():
                     self._detach()
-                if pid and self._cap is None:
-                    self._attach(pid)
-                elif not pid and self._cap is None:
-                    self.state, self.message = "waiting", f"Waiting for {devices.app_label(self.exe)}"
+                if self._cap is None:
+                    pid = devices.find_app_pid(self.exe)
+                    if pid:
+                        self._attach(pid)
+                    else:
+                        self.state, self.message = "waiting", f"Waiting for {devices.app_label(self.exe)}"
             except ImportError:
                 self.state, self.message = "error", "Per-app capture library (proc-tap) is not installed"
                 return
             except Exception as e:
                 self._detach()
                 self.state, self.message = "error", friendly_error(e)
-            self._stop.wait(1.5)
+            self._stop.wait(self.ATTACHED_POLL if self._cap is not None else self.SEARCH_POLL)
 
     def stop(self) -> None:
         self._stop.set()
@@ -357,6 +504,8 @@ class AppInput(Backend):
 
 
 def default_factory(slot: str, spec: dict, cfg: Config) -> Backend:
+    if slot == "out" and spec.get("kind") == "group":
+        return SurroundOutput(spec, cfg)
     if slot == "out":
         return DeviceOutput(spec.get("device", ""), cfg, spec.get("layout", "stereo"), spec.get("upmix", "matrix"))
     kind = spec["kind"]

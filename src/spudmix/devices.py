@@ -168,19 +168,23 @@ def root_pid(proc) -> int:
 
 
 def find_app_pid(exe: str) -> int | None:
+    """Root process of an app: one cheap pass over the process list (name and parent come from a single snapshot)."""
     if not apps_supported():
         return None
     try:
         import psutil
     except Exception:
         return None
-    best = None
-    for p in psutil.process_iter(["name"]):
+    want = exe.lower()
+    match: dict[int, int | None] = {}
+    for p in psutil.process_iter(["name", "ppid"]):
         try:
-            if (p.info["name"] or "").lower() == exe.lower():
-                pid = root_pid(p)
-                if best is None:
-                    best = pid
+            info = p.info
+            if (info.get("name") or "").lower() == want:
+                match[p.pid] = info.get("ppid")
         except Exception:
             continue
-    return best
+    if not match:
+        return None
+    roots = [pid for pid, parent in match.items() if parent not in match]      # helpers have a same-named parent
+    return min(roots) if roots else min(match)

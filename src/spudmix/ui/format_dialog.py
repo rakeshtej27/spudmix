@@ -7,12 +7,13 @@ import sys
 from PySide6.QtWidgets import QComboBox, QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
 from .. import devices
+from ..backends import BITS
 from ..dsp import LAYOUT_LABELS, LAYOUTS, UPMIX_MODES
 from ..engine import LATENCY, RATES, Engine
 from .glass import ToggleSwitch
 from .scale import px
 
-BIT_CHOICES = (("int16", "16-bit"), ("int24", "24-bit"), ("int32", "32-bit"), ("float32", "32-bit float"))
+BIT_CHOICES = tuple((k, v) for k, v in BITS.items())
 BUFFER_CHOICES = (("low", "Low delay (may crackle on busy PCs)"), ("balanced", "Balanced"),
                   ("safe", "Safe (best for Bluetooth, no crackle)"))
 
@@ -92,10 +93,10 @@ class FormatDialog(_Base):
         self.warn = _note("")
         self.root.addWidget(self.warn)
         self.root.addWidget(_note(
-            "SpudMix always mixes in 32-bit float at the sample rate you choose. Windows decides what a device runs "
-            "at in normal (shared) mode, so rate and bit depth only reach the hardware unchanged with Exclusive mode "
-            "on, which also stops other apps from using that device. If a device refuses the format, SpudMix falls "
-            "back to shared mode."))
+            "SpudMix mixes in 32-bit float. Bit depth below 24 is applied by SpudMix itself (with dither), so it "
+            "always works. Windows decides what a device really runs at in normal (shared) mode; Exclusive mode "
+            "makes the device run at exactly this rate and bit depth, and stops other apps from using it. If a "
+            "device refuses the format, SpudMix falls back to shared mode."))
         for w in (self.rate, self.exclusive):
             sig = w.currentIndexChanged if isinstance(w, QComboBox) else w.toggled
             sig.connect(self._update)
@@ -104,7 +105,6 @@ class FormatDialog(_Base):
 
     def _update(self, *_) -> None:
         rate = self.rate.currentData()
-        self.bits.setEnabled(self.exclusive.isChecked())
         msg = ""
         if rate >= 176400:
             msg = "High rates use a lot of CPU and need a device that supports them. If it crackles, go back to 48 or 96 kHz."

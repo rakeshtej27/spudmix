@@ -211,6 +211,7 @@ class PerformanceDialog(QDialog):
     def __init__(self, engine: Engine, parent=None):
         super().__init__(parent)
         self.engine = engine
+        self._mix = (0.0, 0.0)
         self.setWindowTitle("Performance")
         self.setMinimumSize(px(760), px(520))
         root = QVBoxLayout(self)
@@ -247,6 +248,10 @@ class PerformanceDialog(QDialog):
         lines = [f"Engine {'running' if e.running else 'stopped'} · {e.format_text()} · block {block_ms:.1f} ms"
                  f" · buffer mode {e.latency}",
                  f"Glitches counted: {glitches}   Extra buffer added automatically: {extra:.0f} ms", ""]
+        gap, cost = self._mix
+        lines.append(f"Mix thread: longest wait for a turn {gap:.0f} ms · longest block {cost:.1f} ms"
+                     + ("   <- something is starving the audio thread" if gap > 40 else ""))
+        lines.append("")
         rows = e.stream_stats()
         if not rows:
             lines.append("No streams open." if e.running else "Switch the engine on to see live numbers.")
@@ -261,6 +266,8 @@ class PerformanceDialog(QDialog):
         return "\n".join(lines)
 
     def refresh(self) -> None:
+        g, c = self.engine.mix_stats()
+        self._mix = (max(g, self._mix[0]), max(c, self._mix[1]))        # worst values since the window opened
         bar = self.text.verticalScrollBar().value()
         self.text.setPlainText(self.render())
         self.text.verticalScrollBar().setValue(bar)

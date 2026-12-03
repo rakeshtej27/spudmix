@@ -1,3 +1,4 @@
+import sys
 import time
 
 import numpy as np
@@ -358,7 +359,7 @@ def test_buffer_grows_after_underruns():
     before = ring.target
     ring.underruns += 3                          # pretend the device ran dry
     assert wait(lambda: ring.target > before, timeout=4)
-    assert eng.stats()[0] >= 3 and eng.stats()[1] >= 1
+    assert eng.stats()[0] >= 3 and eng.stats()[1] > 0
     eng.stop()
 
 
@@ -369,3 +370,276 @@ def test_layout_persists():
     m2 = Mixer(FS)
     m2.load_dict(m.to_dict())
     assert m2.outputs[o].layout == "5.1" and m2.outputs[o].upmix == "mirror"
+
+
+def test_ring_rebuilds_margin_after_a_gap():
+    ring = DriftRing(FS, FS, 1024)
+    ring.prime(1024)
+    for _ in range(4):
+        ring.read(512)
+    assert ring.underruns >= 1 and ring.holding
+    ring.write(tone(512))                       # audio resumes, but not enough margin yet
+    assert np.abs(ring.read(256)).max() == 0 and ring.underruns == 1
+    ring.write(tone(1024))
+    assert np.abs(ring.read(256)).max() > 0.1 and not ring.holding
+    assert ring.fill > 512                      # margin restored, so the next jitter won't glitch
+
+
+def test_quiet_capture_does_not_grow_the_buffer():
+    class Quiet(FakeIn):
+        continuous = False
+
+    m = Mixer(FS)
+    s = m.add_source("system", "System")
+    eng = Engine(m, lambda slot, spec, cfg: Quiet(spec, cfg))
+    eng.start()
+    assert wait(lambda: eng.status(s)[0] == "ok")
+    ring = eng._src[s].backend.ring
+    before = ring.target
+    ring.underruns += 5
+    time.sleep(1.6)
+    assert ring.target == before and eng.stats()[1] == 0
+    eng.stop()
+
+
+def test_buffer_is_handed_back_when_calm():
+    ring = DriftRing(FS, FS, 1024)
+    ring.grow(512, 8000)
+    assert ring.target == 1536
+    ring.relax(512)
+    assert ring.target == 1024
+    ring.relax(512)
+    assert ring.target == 1024                  # never below what was asked for
+
+
+def test_quantize_limits_word_length_and_leaves_float_alone():
+    from spudmix.backends import container, quantize
+
+    x = (np.sin(np.linspace(0, 40, 4800)) * 0.5).astype(np.float32)[:, None].repeat(2, axis=1)
+    assert quantize(x, "float32") is x and quantize(x, "int24") is x
+    y = quantize(x, "int8")
+    assert np.allclose(y * 128, np.round(y * 128), atol=1e-4)     # every sample sits on an 8-bit step
+    assert np.abs(y - x).max() < 2 / 128 + 1e-6
+    assert container("int8") == "int16" and container("int20") == "int24" and container("float32") == "float32"
+
+
+# ---- custom surround system ---------------------------------------------------------------------------
+def test_speaker_bus_applies_delay_and_trim():
+    from spudmix.dsp import SpeakerBus
+
+    x = np.ones((2000, 2), dtype=np.float32) * 0.5
+    bus = SpeakerBus("5.1", "mirror", FS, {"BL": {"delay_ms": 10.0, "gain_db": -6.0206}, "FL": {}})
+    y = bus.process(x)
+    assert y.shape == (2000, 6)
+    assert np.allclose(y[:, 0], 0.5)                                   # front left untouched
+    assert np.abs(y[:480, 4]).max() == 0                               # BL held back 10 ms (480 samples)
+    assert np.allclose(y[480:, 4], 0.25, atol=1e-3)                    # and 6 dB quieter
+    y2 = bus.process(x)
+    assert np.allclose(y2[:, 4], 0.25, atol=1e-3)                      # delay carried across blocks
+
+
+def make_group_backend(speakers, layout="5.1", mode="mirror"):
+    from spudmix.backends import SurroundOutput
+
+    made = {}
+
+    def make(device, cfg):
+        made[device] = FakeOut({"device": device}, cfg)
+        return made[device]
+
+    be = SurroundOutput({"kind": "group", "layout": layout, "upmix": mode, "speakers": speakers}, Config(FS), make)
+    return be, made
+
+
+def test_surround_output_sends_each_speaker_to_its_device():
+    speakers = {"FL": {"device": "A", "ch": "L"}, "FR": {"device": "A", "ch": "R"},
+                "FC": {"device": "B", "ch": "both"}, "LFE": {"device": None},
+                "BL": {"device": "C", "ch": "L"}, "BR": {"device": "C", "ch": "R"}}
+    be, made = make_group_backend(speakers)
+    be.start()
+    assert set(made) == {"A", "B", "C"} and be.state == "ok"
+    x = np.zeros((1024, 2), dtype=np.float32)
+    x[:, 0] = 0.4                                                       # left only
+    for sub in made.values():
+        sub.ring = DriftRing(FS, FS, 64)
+    be.ring.write(x)
+    a, b, c = (made[k].ring.read(512) for k in "ABC")
+    assert np.abs(a[:, 0]).max() > 0.3 and np.abs(a[:, 1]).max() < 1e-4  # FL -> A left, FR (silent) -> A right
+    assert np.abs(b).max() > 0.1                                         # centre carries the mid
+    assert np.abs(c[:, 0]).max() > 0.3 and np.abs(c[:, 1]).max() < 1e-4  # mirror: rears copy the front pair
+
+
+def test_surround_output_reports_partial_failure():
+    from spudmix.backends import SurroundOutput
+
+    class Bad(FakeIn):
+        def start(self):
+            self.state, self.message = "error", "Device not found"
+
+    def make(device, cfg):
+        return Bad({}, cfg) if device == "bad" else FakeOut({"device": device}, cfg)
+
+    speakers = {"FL": {"device": "good", "ch": "L"}, "FR": {"device": "bad", "ch": "R"}}
+    be = SurroundOutput({"layout": "stereo", "upmix": "front", "speakers": speakers}, Config(FS), make)
+    be.start()
+    assert be.state == "waiting" and "1 of 2" in be.message and "Device not found" in be.message
+    empty = SurroundOutput({"layout": "5.1", "speakers": {}}, Config(FS), make)
+    empty.start()
+    assert empty.state == "error"
+
+
+def test_group_output_persists_and_reopens_only_itself():
+    from spudmix.backends import SurroundOutput
+
+    m = Mixer(FS)
+    single = m.add_output("Speakers", "spk")
+    g = m.add_group("Home theatre", "5.1", "matrix", {"FL": {"device": "A", "ch": "L"}})
+    m2 = Mixer(FS)
+    m2.load_dict(m.to_dict())
+    assert m2.outputs[g].kind == "group" and m2.outputs[g].speakers["FL"]["device"] == "A"
+
+    def factory(slot, spec, cfg):
+        if spec.get("kind") == "group":
+            return SurroundOutput(spec, cfg, lambda d, c: FakeOut({"device": d}, c))
+        return fake_factory(slot, spec, cfg)
+
+    eng = Engine(m, factory)
+    eng.start()
+    assert wait(lambda: eng.status(g)[0] == "ok" and eng.status(single)[0] == "ok")
+    be_single, be_group = eng._out[single].backend, eng._out[g].backend
+    m.outputs[g].speakers["FR"] = {"device": "B", "ch": "R"}
+    eng.sync()
+    assert wait(lambda: eng._out[g].backend is not be_group and eng._out[g].backend is not None)
+    assert eng._out[single].backend is be_single and not be_single.stopped
+    rows = eng.stream_stats()
+    assert any(r["name"].startswith("Home theatre") for r in rows)
+    eng.stop()
+
+
+# ---- pacing and buffer recovery -----------------------------------------------------------------------
+def test_mixing_follows_the_output_devices_clock():
+    """A 'sound card' that consumes slightly fast must never run dry: production is paced by its demand."""
+    import threading
+
+    m = Mixer(FS)
+    o = m.add_output("A", "a")
+    eng = Engine(m, fake_factory)
+    eng.start()
+    assert wait(lambda: eng.status(o)[0] == "ok")
+    ring = eng._out[o].backend.ring
+    stop = threading.Event()
+
+    def card():                                   # reads 480 frames every 9.9 ms: 1.0 % faster than 48 kHz
+        nxt = time.perf_counter()
+        while not stop.is_set():
+            ring.read(480)
+            nxt += 0.0099
+            time.sleep(max(0.0, nxt - time.perf_counter()))
+
+    t = threading.Thread(target=card)
+    t.start()
+    time.sleep(2.0)
+    stop.set()
+    t.join()
+    assert ring.underruns == 0
+    assert abs(ring.fill - ring.target) < 1024
+    eng.stop()
+
+
+def test_other_outputs_keep_playing_when_the_first_device_stalls():
+    m = Mixer(FS)
+    o1, o2 = m.add_output("A", "a"), m.add_output("B", "b")
+    eng = Engine(m, fake_factory)
+    eng.start()
+    assert wait(lambda: eng.status(o1)[0] == "ok" and eng.status(o2)[0] == "ok")
+    r2 = eng._out[o2].backend.ring
+    start = r2.fill
+    time.sleep(0.6)                               # nobody is reading either ring: o1 has stopped asking for data
+    assert r2.fill > start                        # blocks were still made on the fallback schedule
+    eng.stop()
+
+
+def test_extra_buffer_is_capped_and_returns_quickly():
+    from spudmix.engine import CALM_SECONDS, MAX_EXTRA_MS
+
+    m = Mixer(FS)
+    eng = Engine(m, fake_factory)
+    ring = DriftRing(FS, FS, 1536)
+    be = FakeOut({"device": "x"}, Config(FS))
+    be.ring = ring
+    for _ in range(40):                           # forty glitchy seconds
+        ring.underruns += 1
+        eng._watchdog([be], 512)
+    assert ring.target - ring.base_target <= int(FS * MAX_EXTRA_MS / 1000.0)
+    for _ in range(CALM_SECONDS * 20):            # then calm
+        eng._watchdog([be], 512)
+    assert ring.target == ring.base_target
+
+
+# ---- per-app capture stays cheap ---------------------------------------------------------------------
+class _FakeProc:
+    def __init__(self, pid, name, ppid):
+        self.pid, self.info = pid, {"name": name, "ppid": ppid}
+
+
+def _fake_psutil(procs, counter):
+    import types
+
+    mod = types.ModuleType("psutil")
+
+    def process_iter(attrs=None):
+        counter[0] += 1
+        return iter(procs)
+
+    mod.process_iter = process_iter
+    mod.pid_exists = lambda pid: any(p.pid == pid for p in procs)
+    return mod
+
+
+def test_find_app_pid_picks_the_root_of_the_process_tree(monkeypatch):
+    from spudmix import devices
+
+    procs = [_FakeProc(10, "opera.exe", 1), _FakeProc(11, "opera.exe", 10), _FakeProc(12, "opera.exe", 10),
+             _FakeProc(20, "discord.exe", 1), _FakeProc(30, "other.exe", 1)]
+    monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(procs, [0]))
+    monkeypatch.setattr(devices, "apps_supported", lambda: True)
+    assert devices.find_app_pid("Opera.exe") == 10
+    assert devices.find_app_pid("discord.exe") == 20
+    assert devices.find_app_pid("missing.exe") is None
+
+
+def test_app_capture_does_not_rescan_processes_while_attached(monkeypatch):
+    import types
+
+    from spudmix import devices
+    from spudmix.backends import AppInput
+
+    calls = [0]
+    procs = [_FakeProc(10, "opera.exe", 1)]
+    monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(procs, calls))
+    monkeypatch.setattr(devices, "apps_supported", lambda: True)
+
+    class Cap:
+        is_running = True
+
+        def __init__(self, pid, on_data=None):
+            self.pid = pid
+
+        def start(self):
+            pass
+
+        def stop(self):
+            self.is_running = False
+
+    monkeypatch.setitem(sys.modules, "proctap", types.SimpleNamespace(ProcessAudioCapture=Cap))
+    monkeypatch.setattr(AppInput, "ATTACHED_POLL", 0.03)
+    monkeypatch.setattr(AppInput, "SEARCH_POLL", 0.03)
+    be = AppInput("opera.exe", Config(FS))
+    be.start()
+    assert wait(lambda: be.state == "ok")
+    scans = calls[0]
+    time.sleep(0.4)                                   # ~13 watcher wake-ups
+    assert calls[0] == scans                          # none of them scanned the process list
+    procs.clear()                                     # the app quits: it is noticed and capture is released
+    assert wait(lambda: be.state == "waiting")
+    be.stop()

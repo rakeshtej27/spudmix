@@ -27,6 +27,7 @@ from .icon import app_icon
 from .picker import PickerDialog, Providers
 from .scale import px, scale
 from .scenes import SCENES
+from .surround_dialog import PerformanceDialog, SurroundSystemDialog
 
 BUFFERS = {"low": "Low latency", "balanced": "Balanced", "safe": "Safe (best for Bluetooth)"}
 
@@ -165,8 +166,11 @@ class MainWindow(QMainWindow):
     def _clear(row: QHBoxLayout) -> None:
         while row.count():
             item = row.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+            w = item.widget()
+            if w is not None:
+                w.hide()                  # vanish at once; deleteLater alone leaves a ghost until the event loop runs
+                w.setParent(None)
+                w.deleteLater()
 
     def rebuild(self) -> None:
         self._clear(self.in_row)
@@ -252,9 +256,13 @@ class MainWindow(QMainWindow):
     def card_menu(self, kind: str, ident: str, pos) -> None:
         menu = QMenu(self)
         menu.addAction("Rename…", lambda: self.rename(kind, ident))
-        if kind == "output":
-            menu.addAction("Surround sound & spatial audio…", lambda: self.open_surround(ident))
-        menu.addAction("Change device…" if kind == "output" else "Change input…", lambda: self.change_device(kind, ident))
+        if kind == "output" and self.mixer.outputs[ident].kind == "group":
+            menu.addAction("Edit surround system…", lambda: self.open_surround_system(ident))
+        else:
+            if kind == "output":
+                menu.addAction("Surround sound & spatial audio…", lambda: self.open_surround(ident))
+            menu.addAction("Change device…" if kind == "output" else "Change input…",
+                           lambda: self.change_device(kind, ident))
         menu.addSeparator()
         menu.addAction("Remove", lambda: self.remove(kind, ident))
         menu.exec(pos)
@@ -264,6 +272,24 @@ class MainWindow(QMainWindow):
             self.engine.sync()                  # only this output reopens, with the new speaker layout
             self.refresh_status()
         SurroundDialog(self.mixer.outputs[oid], changed, self).exec()
+
+    def open_surround_system(self, oid: str | None = None) -> None:
+        def save(ident, name, layout, upmix, speakers):
+            if ident is None or ident not in self.mixer.outputs:
+                ident = self.mixer.add_group(name, layout, upmix, speakers)
+            else:
+                with self.mixer.lock:
+                    o = self.mixer.outputs[ident]
+                    o.name, o.layout, o.upmix, o.speakers = name, layout, upmix, speakers
+            self.engine.sync()                  # only this surround system reopens; everything else keeps playing
+            self.rebuild()
+            return ident
+
+        state = self.mixer.outputs[oid] if oid else None
+        SurroundSystemDialog(self.providers, state, self, save, self.engine.test_speaker).exec()
+
+    def open_performance(self) -> None:
+        PerformanceDialog(self.engine, self).exec()
 
     def open_format(self) -> None:
         if FormatDialog(self.engine, self).exec():
@@ -298,6 +324,8 @@ class MainWindow(QMainWindow):
             menu.addAction(a)
         menu.addSeparator()
         menu.addAction("Audio format and buffer…", self.open_format)
+        menu.addAction("Build a surround system…", lambda: self.open_surround_system())
+        menu.addAction("Performance…", self.open_performance)
         menu.addSeparator()
         menu.addAction("Full screen (F11)", self.toggle_fullscreen)
         menu.exec(pos)
@@ -321,8 +349,8 @@ class MainWindow(QMainWindow):
         if not self.engine.running:
             self.engine_status.setText("Stopped")
             return
-        grown = self.engine.stats()[1]
-        extra = f" · buffer +{grown}" if grown else ""
+        extra_ms = self.engine.stats()[1]
+        extra = f" · buffer +{extra_ms:.0f} ms" if extra_ms >= 1 else ""
         self.engine_status.setText(self.engine.format_text() + extra)
 
     def toggle_fullscreen(self) -> None:

@@ -4,6 +4,7 @@ No audio I/O and no GUI imports here, so everything in this module is testable h
 """
 from __future__ import annotations
 
+import copy
 import threading
 from dataclasses import dataclass, field
 
@@ -46,6 +47,8 @@ class OutputState:
     eq: list = field(default_factory=_flat)
     layout: str = "stereo"         # speaker layout sent to the device: stereo | quad | 5.1 | 7.1
     upmix: str = "matrix"          # how a stereo mix fills extra speakers: front | mirror | matrix
+    kind: str = "device"           # "device" = one audio device, "group" = a custom surround system
+    speakers: dict = field(default_factory=dict)   # group only: position -> {device, ch, delay_ms, gain_db}
 
 
 class Mixer:
@@ -78,6 +81,14 @@ class Mixer:
             if not any(s.routes for s in self.sources.values()):     # nothing routed yet: make it audible
                 for s in self.sources.values():
                     s.routes.append(oid)
+            return oid
+
+    def add_group(self, name: str, layout: str, upmix: str, speakers: dict) -> str:
+        """A custom surround system: each speaker position can be sent to a different audio device."""
+        with self.lock:
+            oid = self.add_output(name, "")
+            o = self.outputs[oid]
+            o.kind, o.layout, o.upmix, o.speakers = "group", layout, upmix, copy.deepcopy(speakers)
             return oid
 
     def add_source(self, kind: str, name: str, device: str = "", app: str = "") -> str:
@@ -120,7 +131,8 @@ class Mixer:
             return {
                 "counter": self._counter,
                 "sources": [vars(s).copy() | {"eq": list(s.eq), "routes": list(s.routes)} for s in self.sources.values()],
-                "outputs": [vars(o).copy() | {"eq": list(o.eq)} for o in self.outputs.values()],
+                "outputs": [vars(o).copy() | {"eq": list(o.eq), "speakers": copy.deepcopy(o.speakers)}
+                            for o in self.outputs.values()],
             }
 
     def load_dict(self, data: dict) -> None:
