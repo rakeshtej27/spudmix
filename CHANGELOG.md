@@ -1,16 +1,5 @@
 # Changelog
 
-## 0.3.1
-- Crackle and delay: a stream that runs dry now rebuilds its safety margin instead of glitching again and again,
-  and system / app capture (which goes quiet while nothing plays) no longer inflates the buffer. Extra buffer is
-  handed back after 30 quiet seconds.
-- Performance window (gear menu): live buffer, device latency, glitch counts and estimated delay per stream, with a
-  Copy button for bug reports.
-- Bit depth: 8, 16, 20, 24, 32-bit and 32-bit float, always selectable (applied with dither in normal mode, by the
-  device in exclusive mode).
-- Custom surround system: give every speaker (front, centre, subwoofer, rear, side) its own output device, with a
-  per-speaker delay, level and channel, and a Test button for each speaker.
-
 ## 0.3.0
 - Fixes for crackle and delay: no more "high latency" device buffers, constant-length mix blocks at any sample
   rate, a real-time priority mix thread, and a safety net that enlarges a stream's buffer by itself when it runs dry.

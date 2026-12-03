@@ -31,11 +31,8 @@ _MAX_ADJ = 0.005
 
 class DriftRing:
     def __init__(self, src_rate: float, dst_rate: float, target_frames: int, max_frames: int | None = None):
-        self.src_rate = float(src_rate)
         self.base = float(src_rate) / float(dst_rate)   # source frames consumed per output frame
         self.target = max(64, int(target_frames))
-        self.base_target = self.target
-        self.holding = False                  # ran dry: stay silent until the safety margin is rebuilt
         self.max = int(max_frames or self.target * 8)
         self.buf = np.zeros((_A - 1, 2), dtype=np.float32)
         self.pos = float(_A - 1)
@@ -56,11 +53,6 @@ class DriftRing:
             self.max = max(self.max, self.target * 8)
             return True
 
-    def relax(self, frames: int) -> None:
-        """Hand back some of the extra safety margin (after a long glitch-free spell)."""
-        with self.lock:
-            self.target = max(self.base_target, self.target - int(frames))
-
     def prime(self, frames: int) -> None:
         """Pre-fill with silence so a freshly started consumer has headroom."""
         self.write(np.zeros((int(frames), 2), dtype=np.float32))
@@ -79,10 +71,6 @@ class DriftRing:
         out = np.zeros((n, 2), dtype=np.float32)
         with self.lock:
             buf, length = self.buf, len(self.buf)
-            if self.holding:                  # after an underrun, rebuild the margin instead of glitching repeatedly
-                if length - self.pos < self.target:
-                    return out
-                self.holding = False
             err = (length - self.pos - self.target) / self.target
             ratio = self.base * (1.0 + float(np.clip(err * 0.01, -_MAX_ADJ, _MAX_ADJ)))
             p = self.pos + np.arange(n) * ratio
@@ -90,7 +78,6 @@ class DriftRing:
             m = int(np.count_nonzero(i0 + _A < length))
             if m < n:
                 self.underruns += 1
-                self.holding = True
             if m:
                 phase = np.rint((p[:m] - i0[:m]) * _PHASES).astype(np.int64)
                 idx = np.clip(i0[:m, None] + _OFFS[None, :], 0, length - 1)

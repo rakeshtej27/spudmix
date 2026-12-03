@@ -43,12 +43,6 @@ QPushButton#ghost {{ background: rgba(255,255,255,12); border: 1px solid rgba(25
 QPushButton#ghost:hover {{ border-color: rgba(255,255,255,80); }}
 QComboBox {{ background: rgba(255,255,255,14); border: 1px solid rgba(255,255,255,30); border-radius: {s(14)}px;
     padding: {s(5)}px {s(12)}px; min-width: {s(150)}px; }}
-QLineEdit, QSpinBox, QDoubleSpinBox {{ min-width: {s(70)}px; background: rgba(255,255,255,14);
-    border: 1px solid rgba(255,255,255,30); border-radius: {s(14)}px; padding: {s(5)}px {s(10)}px;
-    selection-background-color: rgba(90,242,60,60); }}
-QSpinBox::up-button, QSpinBox::down-button, QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{ width: 0; }}
-QPlainTextEdit {{ background: rgba(255,255,255,10); border: 1px solid rgba(255,255,255,24); border-radius: {s(12)}px;
-    padding: {s(8)}px; font-family: Consolas, "Cascadia Mono", monospace; }}
 QComboBox QAbstractItemView {{ background: #0d100f; border: 1px solid rgba(255,255,255,30);
     selection-background-color: rgba(90,242,60,48); outline: 0; }}
 QListWidget {{ background: transparent; border: none; outline: 0; }}

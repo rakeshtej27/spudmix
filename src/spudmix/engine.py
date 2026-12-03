@@ -5,8 +5,6 @@ or swapping any single input or output only touches that device's stream. Nothin
 """
 from __future__ import annotations
 
-import copy
-import json
 import math
 import queue
 import sys
@@ -17,7 +15,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .backends import BITS, Backend, Config, default_factory
+from .backends import Backend, Config, default_factory
 from .mixer import Mixer
 
 # mode -> (block length in ms, input buffer in blocks, output buffer in blocks, device latency in seconds)
@@ -42,6 +40,7 @@ class Engine:
         self._fixed_block = block
         self.latency, self.bits, self.exclusive = latency, bits, exclusive
         self.glitches = 0
+        self.grown = 0
         self._src: dict[str, Runtime] = {}
         self._out: dict[str, Runtime] = {}
         self._lock = threading.RLock()
@@ -69,7 +68,7 @@ class Engine:
         return Config(self.mixer.fs, self.block, i, o, dev, self.bits, self.exclusive)
 
     def format_text(self) -> str:
-        bits = BITS.get(self.bits, "32-bit float")
+        bits = {"float32": "32-bit float", "int32": "32-bit", "int24": "24-bit", "int16": "16-bit"}[self.bits]
         return f"{self.mixer.fs / 1000:g} kHz · {bits}" + (" · exclusive" if self.exclusive else "")
 
     def start(self) -> None:
@@ -145,15 +144,8 @@ class Engine:
         with self.mixer.lock:
             want_src = {i: (self._src_sig(s), {"kind": s.kind, "device": s.device, "app": s.app})
                         for i, s in self.mixer.sources.items()}
-            want_out = {}
-            for i, o in self.mixer.outputs.items():
-                if o.kind == "group":
-                    sig = ("group", o.layout, o.upmix, json.dumps(o.speakers, sort_keys=True))
-                    want_out[i] = (sig, {"kind": "group", "layout": o.layout, "upmix": o.upmix,
-                                         "speakers": copy.deepcopy(o.speakers)})
-                else:
-                    want_out[i] = (("out", o.device, o.layout, o.upmix),
-                                   {"kind": "device", "device": o.device, "layout": o.layout, "upmix": o.upmix})
+            want_out = {i: (("out", o.device, o.layout, o.upmix), {"device": o.device, "layout": o.layout, "upmix": o.upmix})
+                        for i, o in self.mixer.outputs.items()}
         for slot, store, want in (("src", self._src, want_src), ("out", self._out, want_out)):
             with self._lock:
                 stale = [i for i in store if i not in want]
@@ -207,43 +199,6 @@ class Engine:
             return rt.backend.state, rt.backend.message
         return rt.state, rt.message
 
-    def test_speaker(self, output_id: str, position: str) -> None:
-        """Play a tone from one speaker of a custom surround system."""
-        with self._lock:
-            rt = self._out.get(output_id)
-        be = rt.backend if rt else None
-        if be is not None and hasattr(be, "test"):
-            be.test(position)
-
-    def stream_stats(self) -> list[dict]:
-        """One row per stream, for the performance window."""
-        rows = []
-        block_ms = self.block / self.mixer.fs * 1000.0
-        with self._lock:
-            items = [("in", i, rt) for i, rt in self._src.items()] + [("out", i, rt) for i, rt in self._out.items()]
-        for kind, ident, rt in items:
-            be = rt.backend
-            st = self.mixer.sources.get(ident) or self.mixer.outputs.get(ident)
-            if st is None:
-                continue
-            subs = list(getattr(be, "subs", {}).values()) or [be]
-            for sub in subs:
-                if sub is None:
-                    continue
-                ring = getattr(sub, "ring", None)
-                rate = getattr(ring, "src_rate", self.mixer.fs) or self.mixer.fs
-                fill = ring.fill / rate * 1000.0 if hasattr(ring, "fill") else 0.0
-                target = ring.target / rate * 1000.0 if hasattr(ring, "target") else 0.0
-                dev = getattr(sub, "dev_latency_ms", 0.0)
-                cb = getattr(sub, "cb_max", 0.0) * 1000.0
-                if hasattr(sub, "cb_max"):
-                    sub.cb_max = 0.0
-                name = st.name if sub is be else f"{st.name} · {getattr(sub, 'device', '') or 'default'}"
-                rows.append({"kind": kind, "name": name, "state": sub.state, "message": sub.message, "fill_ms": fill,
-                             "target_ms": target, "underruns": getattr(ring, "underruns", 0), "device_ms": dev,
-                             "callback_ms": cb, "delay_ms": (block_ms + target + dev) if kind == "out" else None})
-        return rows
-
     def test_tone(self, output_id: str, seconds: float = 1.2) -> None:
         self._tones[output_id] = int(seconds * self.mixer.fs)
 
@@ -261,27 +216,16 @@ class Engine:
         except Exception:
             pass
 
-    def _watchdog(self, backends: list, block: int) -> None:
-        """Once a second: a device stream that keeps running dry gets more buffer (and gives it back when calm).
-
-        Only streams that deliver audio continuously are judged. System-audio and per-app capture legitimately
-        go quiet while nothing plays, which is not a glitch and must not grow the delay.
-        """
-        step, limit = max(32, block // 2), int(self.mixer.fs * MAX_BUFFER_MS / 1000.0)
-        for be in backends:
-            if not getattr(be, "continuous", True):
-                continue
-            for ring in be.rings():
-                seen = getattr(ring, "_seen", 0)
-                if ring.underruns > seen:
-                    self.glitches += ring.underruns - seen
-                    ring._seen, ring._calm = ring.underruns, 0
-                    ring.grow(step, limit)
-                else:
-                    ring._calm = getattr(ring, "_calm", 0) + 1
-                    if ring._calm >= 30 and ring.target > ring.base_target:      # 30 quiet seconds: hand some back
-                        ring.relax(step)
-                        ring._calm = 0
+    def _watchdog(self, rings: list, block: int) -> None:
+        """Once a second: if a stream ran dry, give it more buffer so the crackle stops (costs a little delay)."""
+        for ring in rings:
+            seen = getattr(ring, "_seen", 0)
+            if ring.underruns > seen:
+                self.glitches += ring.underruns - seen
+                ring._seen = ring.underruns
+                limit = int(self.mixer.fs * MAX_BUFFER_MS / 1000.0)
+                if ring.grow(block // 2, limit):
+                    self.grown += 1
 
     def _mix_loop(self) -> None:
         self._boost_thread()
@@ -317,7 +261,8 @@ class Engine:
             now = time.perf_counter()
             if now - last_watch >= 1.0:
                 last_watch = now
-                self._watchdog([be for _, be in (*srcs, *outs) if be is not None], block)
+                rings = [getattr(be, "ring", None) for _, be in (*srcs, *outs)]
+                self._watchdog([r for r in rings if r is not None], block)
             nxt += period
             delay = nxt - time.perf_counter()
             if delay > 0:
@@ -325,12 +270,6 @@ class Engine:
             elif delay < -0.25:                              # fell far behind (debugger, suspend): resync
                 nxt = time.perf_counter()
 
-    def stats(self) -> tuple[int, float]:
-        """(glitches counted so far, extra buffer in ms the safety net is currently adding)."""
-        extra = 0.0
-        with self._lock:
-            for rt in (*self._src.values(), *self._out.values()):
-                for ring in (rt.backend.rings() if rt.backend is not None else []):
-                    if getattr(rt.backend, "continuous", True):
-                        extra = max(extra, (ring.target - ring.base_target) / self.mixer.fs * 1000.0)
-        return self.glitches, extra
+    def stats(self) -> tuple[int, int]:
+        """(glitches heard so far, times the buffer was enlarged automatically)."""
+        return self.glitches, self.grown
