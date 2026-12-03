@@ -39,7 +39,7 @@ Windows SmartScreen may warn on first launch because the executable is not code-
 ### From source
 
 ```bash
-git clone https://github.com/<you>/spudmix.git
+git clone https://github.com/rakeshtej27/spudmix.git
 cd spudmix
 pip install -e .
 spudmix
